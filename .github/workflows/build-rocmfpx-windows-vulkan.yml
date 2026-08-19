@@ -137,7 +137,7 @@ jobs:
           foreach ($file in $required) {
             $p = Join-Path $bin $file
             if (-not (Test-Path $p)) {
-              Write-Host "Current files in $bin:"
+              Write-Host "Current files in ${bin}:"
               Get-ChildItem $bin | Sort-Object Name | Select-Object Name, Length
               throw "Required output missing: $file"
             }
