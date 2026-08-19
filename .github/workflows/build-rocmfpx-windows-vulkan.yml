@@ -1,0 +1,108 @@
+name: Build ROCmFPX Windows Vulkan x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-vulkan:
+    runs-on: windows-2025
+
+    env:
+      VULKAN_VERSION: 1.4.313.2
+      ROCMFPX_REPO: https://github.com/charlie12345/ROCmFPX.git
+
+    steps:
+      - name: Clone ROCmFPX main
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch main $env:ROCMFPX_REPO ROCmFPX
+          Set-Location ROCmFPX
+          git rev-parse HEAD | Set-Content ROCmFPX-COMMIT.txt
+          git log -1 --format="%H%n%cd%n%s" --date=iso | Add-Content ROCmFPX-COMMIT.txt
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-Installer.exe"
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+
+          curl.exe -L --fail --retry 3 -o $installer $url
+          & $installer --accept-licenses --default-answer --confirm-command install
+
+          $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          if (-not (Test-Path $sdk)) {
+            throw "Vulkan SDK was not installed at $sdk"
+          }
+
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$sdk\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Configure Windows Vulkan build
+        shell: pwsh
+        working-directory: ROCmFPX
+        run: |
+          cmake -S . -B build `
+            -G "Visual Studio 17 2022" `
+            -A x64 `
+            -DGGML_VULKAN=ON `
+            -DGGML_HIP=OFF `
+            -DGGML_CUDA=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TOOLS=ON `
+            -DLLAMA_BUILD_SERVER=ON
+
+      - name: Build Release
+        shell: pwsh
+        working-directory: ROCmFPX
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Prepare package
+        shell: pwsh
+        working-directory: ROCmFPX
+        run: |
+          $bin = Resolve-Path "build\bin\Release"
+          $required = @(
+            "llama-server.exe",
+            "llama-cli.exe",
+            "llama-bench.exe",
+            "llama-quantize.exe"
+          )
+
+          foreach ($file in $required) {
+            if (-not (Test-Path (Join-Path $bin $file))) {
+              throw "Required file missing: $file"
+            }
+          }
+
+          $vk = Get-ChildItem $bin -Filter "ggml-vulkan*.dll" -ErrorAction SilentlyContinue
+          if (-not $vk) {
+            throw "ggml-vulkan DLL was not produced"
+          }
+
+          Copy-Item "LICENSE" $bin -Force
+          Copy-Item "ROCmFPX-COMMIT.txt" $bin -Force
+
+          $zip = Join-Path (Resolve-Path ".") "ROCmFPX-Windows-Vulkan-x64.zip"
+          if (Test-Path $zip) {
+            Remove-Item $zip -Force
+          }
+
+          Compress-Archive -Path "$bin\*" -DestinationPath $zip -CompressionLevel Optimal
+
+          Write-Host "Package contents:"
+          Get-ChildItem $bin | Select-Object Name, Length
+
+      - name: Upload Windows Vulkan package
+        uses: actions/upload-artifact@v6
+        with:
+          name: ROCmFPX-Windows-Vulkan-x64
+          path: ROCmFPX/ROCmFPX-Windows-Vulkan-x64.zip
+          if-no-files-found: error
+          retention-days: 14
