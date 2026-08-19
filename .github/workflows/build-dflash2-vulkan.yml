@@ -1,0 +1,233 @@
+name: Build DFlash2 Windows Vulkan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 Vulkan - DFlash2 PR #27342
+    runs-on: windows-2025
+
+    steps:
+      # ------------------------------------------------------------
+      # 1. llama.cpp 本家を取得
+      # ------------------------------------------------------------
+      - name: Checkout llama.cpp
+        uses: actions/checkout@v6
+        with:
+          repository: ggml-org/llama.cpp
+          fetch-depth: 0
+
+      # ------------------------------------------------------------
+      # 2. DFlash2 PR #27342 を取得して checkout
+      # ------------------------------------------------------------
+      - name: Checkout DFlash2 PR #27342
+        shell: cmd
+        run: |
+          git fetch origin pull/27342/head:dflash2-pr
+          git checkout dflash2-pr
+
+          echo.
+          echo ===== Checked out commit =====
+          git log -1 --oneline
+
+      # ------------------------------------------------------------
+      # 3. llama.cpp の build number を取得
+      #
+      #    llama.cpp の bxxxxx は、
+      #    git rev-list --count HEAD
+      #    で算出される。
+      # ------------------------------------------------------------
+      - name: Get build information
+        id: version
+        shell: pwsh
+        run: |
+          $buildNumber = git rev-list --count HEAD
+          $commit = git rev-parse --short HEAD
+
+          $version = "b$buildNumber"
+          $zipName = "llama-$version-bin-win-vulkan-x64.zip"
+
+          echo "build_number=$buildNumber" >> $env:GITHUB_OUTPUT
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+          echo "commit=$commit" >> $env:GITHUB_OUTPUT
+          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Build number : $buildNumber"
+          Write-Host "Version      : $version"
+          Write-Host "Commit       : $commit"
+          Write-Host "ZIP          : $zipName"
+
+      # ------------------------------------------------------------
+      # 4. Vulkan SDK をインストール
+      #
+      # llama.cpp Vulkan build に必要。
+      # ------------------------------------------------------------
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk -y --no-progress
+
+          # Chocolatey が設定した環境変数を現在の step に反映
+          $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+          $userPath    = [Environment]::GetEnvironmentVariable("Path", "User")
+
+          echo "$machinePath;$userPath" >> $env:GITHUB_PATH
+
+      # ------------------------------------------------------------
+      # 5. Vulkan SDK の確認
+      # ------------------------------------------------------------
+      - name: Check Vulkan SDK
+        shell: cmd
+        run: |
+          echo ===== Vulkan SDK =====
+          echo VULKAN_SDK=%VULKAN_SDK%
+
+          where glslc
+          glslc --version
+
+      # ------------------------------------------------------------
+      # 6. CMake configure
+      #
+      # Vulkan ON
+      # Release
+      # x64
+      # ------------------------------------------------------------
+      - name: Configure Vulkan build
+        shell: cmd
+        run: |
+          cmake -S . -B build ^
+            -A x64 ^
+            -DGGML_VULKAN=ON ^
+            -DCMAKE_BUILD_TYPE=Release
+
+      # ------------------------------------------------------------
+      # 7. Release build
+      # ------------------------------------------------------------
+      - name: Build
+        shell: cmd
+        run: |
+          cmake --build build ^
+            --config Release ^
+            --parallel
+
+      # ------------------------------------------------------------
+      # 8. llama-server が生成されているか確認
+      # ------------------------------------------------------------
+      - name: Verify build
+        shell: cmd
+        run: |
+          echo ===== build\bin\Release =====
+          dir build\bin\Release
+
+          if not exist build\bin\Release\llama-server.exe (
+            echo ERROR: llama-server.exe was not generated.
+            exit /b 1
+          )
+
+          echo.
+          echo ===== llama-server version =====
+          build\bin\Release\llama-server.exe --version
+
+      # ------------------------------------------------------------
+      # 9. 配布用ディレクトリ作成
+      #
+      # exe / dll をまとめる。
+      # Vulkan backend DLL もここに含まれる。
+      # ------------------------------------------------------------
+      - name: Prepare package
+        shell: pwsh
+        run: |
+          $packageDir = "package"
+
+          if (Test-Path $packageDir) {
+              Remove-Item $packageDir -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Path $packageDir | Out-Null
+
+          Copy-Item "build/bin/Release/*.exe" $packageDir -Force
+          Copy-Item "build/bin/Release/*.dll" $packageDir -Force
+
+          Write-Host ""
+          Write-Host "===== Package contents ====="
+          Get-ChildItem $packageDir | Format-Table Name, Length
+
+      # ------------------------------------------------------------
+      # 10. 本家リリースと同様の名前で ZIP 化
+      #
+      # llama-bxxxxx-bin-win-vulkan-x64.zip
+      # ------------------------------------------------------------
+      - name: Create ZIP
+        shell: pwsh
+        run: |
+          $zipName = "${{ steps.version.outputs.zip_name }}"
+
+          if (Test-Path $zipName) {
+              Remove-Item $zipName -Force
+          }
+
+          Compress-Archive `
+            -Path "package/*" `
+            -DestinationPath $zipName `
+            -CompressionLevel Optimal
+
+          Write-Host ""
+          Write-Host "===== Created ZIP ====="
+          Get-Item $zipName | Format-Table Name, Length
+
+      # ------------------------------------------------------------
+      # 11. SHA256 作成
+      # ------------------------------------------------------------
+      - name: Create SHA256
+        shell: pwsh
+        run: |
+          $zipName = "${{ steps.version.outputs.zip_name }}"
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
+
+          "$hash  $zipName" |
+            Out-File `
+              -FilePath "$zipName.sha256" `
+              -Encoding ascii
+
+          Write-Host ""
+          Write-Host "===== SHA256 ====="
+          Get-Content "$zipName.sha256"
+
+      # ------------------------------------------------------------
+      # 12. GitHub Actions Artifact としてアップロード
+      # ------------------------------------------------------------
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.version.outputs.version }}-dflash2-win-vulkan-x64
+          path: |
+            ${{ steps.version.outputs.zip_name }}
+            ${{ steps.version.outputs.zip_name }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      # ------------------------------------------------------------
+      # 13. Job Summary
+      # ------------------------------------------------------------
+      - name: Write summary
+        shell: pwsh
+        run: |
+          @"
+          # DFlash2 Windows Vulkan Build
+
+          | Item | Value |
+          |---|---|
+          | PR | ggml-org/llama.cpp #27342 |
+          | Commit | `${{ steps.version.outputs.commit }}` |
+          | Build | `${{ steps.version.outputs.version }}` |
+          | Backend | Vulkan |
+          | Platform | Windows x64 |
+          | ZIP | `${{ steps.version.outputs.zip_name }}` |
+
+          Artifact:
+          `${{ steps.version.outputs.version }}-dflash2-win-vulkan-x64`
+          "@ >> $env:GITHUB_STEP_SUMMARY
