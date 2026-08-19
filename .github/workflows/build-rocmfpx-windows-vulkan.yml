@@ -8,7 +8,9 @@ permissions:
 
 jobs:
   build-windows-vulkan:
-    runs-on: windows-2025
+    # windows-2025 migrated to Visual Studio 2026 in 2026.
+    # Use windows-2022 because this workflow intentionally uses VS 2022.
+    runs-on: windows-2022
 
     env:
       VULKAN_VERSION: 1.4.313.2
@@ -23,6 +25,20 @@ jobs:
           git rev-parse HEAD | Set-Content ROCmFPX-COMMIT.txt
           git log -1 --format="%H%n%cd%n%s" --date=iso | Add-Content ROCmFPX-COMMIT.txt
 
+      - name: Show build environment
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found"
+          }
+
+          & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+
       - name: Install Vulkan SDK
         shell: pwsh
         run: |
@@ -30,7 +46,14 @@ jobs:
           $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
 
           curl.exe -L --fail --retry 3 -o $installer $url
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download Vulkan SDK"
+          }
+
           & $installer --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) {
+            throw "Vulkan SDK installer failed with exit code $LASTEXITCODE"
+          }
 
           $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
           if (-not (Test-Path $sdk)) {
@@ -38,7 +61,10 @@ jobs:
           }
 
           "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "$sdk\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+          Write-Host "Installed Vulkan SDK: $sdk"
+          Get-ChildItem "$sdk\Bin" -Filter "glslc.exe" -ErrorAction Stop
 
       - name: Configure Windows Vulkan build
         shell: pwsh
@@ -57,47 +83,91 @@ jobs:
             -DLLAMA_BUILD_TOOLS=ON `
             -DLLAMA_BUILD_SERVER=ON
 
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configure failed"
+          }
+
       - name: Build Release
         shell: pwsh
         working-directory: ROCmFPX
         run: |
           cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build failed"
+          }
 
-      - name: Prepare package
+      - name: Validate build
         shell: pwsh
         working-directory: ROCmFPX
         run: |
-          $bin = Resolve-Path "build\bin\Release"
+          $bin = "build\bin\Release"
+
           $required = @(
             "llama-server.exe",
             "llama-cli.exe",
             "llama-bench.exe",
-            "llama-quantize.exe"
+            "llama-quantize.exe",
+            "ggml.dll",
+            "ggml-base.dll",
+            "ggml-cpu.dll",
+            "ggml-vulkan.dll"
           )
 
           foreach ($file in $required) {
-            if (-not (Test-Path (Join-Path $bin $file))) {
-              throw "Required file missing: $file"
+            $path = Join-Path $bin $file
+            if (-not (Test-Path $path)) {
+              throw "Required build output missing: $path"
             }
           }
 
-          $vk = Get-ChildItem $bin -Filter "ggml-vulkan*.dll" -ErrorAction SilentlyContinue
-          if (-not $vk) {
-            throw "ggml-vulkan DLL was not produced"
-          }
+          Write-Host "Required binaries found."
+          Get-ChildItem $bin | Sort-Object Name | Select-Object Name, Length
 
-          Copy-Item "LICENSE" $bin -Force
-          Copy-Item "ROCmFPX-COMMIT.txt" $bin -Force
+      - name: Prepare ZIP
+        shell: pwsh
+        working-directory: ROCmFPX
+        run: |
+          $source = Resolve-Path "build\bin\Release"
+          $stage = Join-Path (Resolve-Path ".") "package"
+
+          if (Test-Path $stage) {
+            Remove-Item $stage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+
+          Copy-Item "$source\*" $stage -Recurse -Force
+
+          if (Test-Path "LICENSE") {
+            Copy-Item "LICENSE" $stage -Force
+          }
+          Copy-Item "ROCmFPX-COMMIT.txt" $stage -Force
+
+          @"
+          ROCmFPX Windows Vulkan x64
+
+          Backend:
+            Vulkan: ON
+            HIP: OFF
+            CUDA: OFF
+
+          Build runner:
+            GitHub Actions windows-2022
+            Visual Studio 2022 x64
+
+          First check on your PC:
+            .\llama-server.exe --list-devices
+
+          Dual GPU example:
+            -dev Vulkan0,Vulkan1 -sm layer -ts 1,1
+          "@ | Set-Content (Join-Path $stage "BUILD-INFO.txt")
 
           $zip = Join-Path (Resolve-Path ".") "ROCmFPX-Windows-Vulkan-x64.zip"
           if (Test-Path $zip) {
             Remove-Item $zip -Force
           }
 
-          Compress-Archive -Path "$bin\*" -DestinationPath $zip -CompressionLevel Optimal
-
-          Write-Host "Package contents:"
-          Get-ChildItem $bin | Select-Object Name, Length
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+          Write-Host "Created: $zip"
 
       - name: Upload Windows Vulkan package
         uses: actions/upload-artifact@v6
