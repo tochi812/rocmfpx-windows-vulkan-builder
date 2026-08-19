@@ -7,37 +7,49 @@ permissions:
   contents: read
 
 jobs:
-  build-windows-vulkan:
-    # windows-2025 migrated to Visual Studio 2026 in 2026.
-    # Use windows-2022 because this workflow intentionally uses VS 2022.
+  build:
     runs-on: windows-2022
 
     env:
       VULKAN_VERSION: 1.4.313.2
       ROCMFPX_REPO: https://github.com/charlie12345/ROCmFPX.git
+      SRC_DIR: C:\r
+      BUILD_DIR: C:\b
 
     steps:
-      - name: Clone ROCmFPX main
+      - name: Prepare short paths and clone ROCmFPX
         shell: pwsh
         run: |
-          git clone --depth 1 --branch main $env:ROCMFPX_REPO ROCmFPX
-          Set-Location ROCmFPX
+          if (Test-Path $env:SRC_DIR) {
+            Remove-Item $env:SRC_DIR -Recurse -Force
+          }
+          if (Test-Path $env:BUILD_DIR) {
+            Remove-Item $env:BUILD_DIR -Recurse -Force
+          }
+
+          git clone --depth 1 --branch main $env:ROCMFPX_REPO $env:SRC_DIR
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to clone ROCmFPX"
+          }
+
+          Set-Location $env:SRC_DIR
           git rev-parse HEAD | Set-Content ROCmFPX-COMMIT.txt
           git log -1 --format="%H%n%cd%n%s" --date=iso | Add-Content ROCmFPX-COMMIT.txt
 
-      - name: Show build environment
+      - name: Show runner tools
         shell: pwsh
         run: |
           cmake --version
           ninja --version
 
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) {
-            throw "vswhere.exe not found"
+          $vs = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
+          if (-not (Test-Path $vs)) {
+            throw "Visual Studio 2022 Enterprise not found at: $vs"
           }
 
-          & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-            -property installationPath
+          Write-Host "Visual Studio 2022 found."
+          Write-Host "Source path: $env:SRC_DIR"
+          Write-Host "Build path:  $env:BUILD_DIR"
 
       - name: Install Vulkan SDK
         shell: pwsh
@@ -63,44 +75,53 @@ jobs:
           "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
-          Write-Host "Installed Vulkan SDK: $sdk"
-          Get-ChildItem "$sdk\Bin" -Filter "glslc.exe" -ErrorAction Stop
-
-      - name: Configure Windows Vulkan build
-        shell: pwsh
-        working-directory: ROCmFPX
-        run: |
-          cmake -S . -B build `
-            -G "Visual Studio 17 2022" `
-            -A x64 `
-            -DGGML_VULKAN=ON `
-            -DGGML_HIP=OFF `
-            -DGGML_CUDA=OFF `
-            -DGGML_NATIVE=OFF `
-            -DGGML_BACKEND_DL=ON `
-            -DLLAMA_BUILD_TESTS=OFF `
-            -DLLAMA_BUILD_EXAMPLES=OFF `
-            -DLLAMA_BUILD_TOOLS=ON `
-            -DLLAMA_BUILD_SERVER=ON
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "CMake configure failed"
+          if (-not (Test-Path "$sdk\Bin\glslc.exe")) {
+            throw "glslc.exe not found in Vulkan SDK"
           }
 
-      - name: Build Release
-        shell: pwsh
-        working-directory: ROCmFPX
-        run: |
-          cmake --build build --config Release --parallel
-          if ($LASTEXITCODE -ne 0) {
-            throw "Build failed"
-          }
+          Write-Host "Vulkan SDK ready: $sdk"
 
-      - name: Validate build
-        shell: pwsh
-        working-directory: ROCmFPX
+      - name: Configure and build with Ninja
+        shell: cmd
         run: |
-          $bin = "build\bin\Release"
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b %errorlevel%
+
+          where cl
+          where ninja
+          where cmake
+          where glslc
+
+          cmake -S C:\r -B C:\b -G "Ninja Multi-Config" ^
+            -DGGML_VULKAN=ON ^
+            -DGGML_HIP=OFF ^
+            -DGGML_CUDA=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_OPENMP=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=ON ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_WEBUI=OFF ^
+            -DLLAMA_OPENSSL=OFF
+
+          if errorlevel 1 exit /b %errorlevel%
+
+          cmake --build C:\b --config Release --parallel
+          if errorlevel 1 exit /b %errorlevel%
+
+      - name: Validate outputs
+        shell: pwsh
+        run: |
+          $bin = "C:\b\bin\Release"
+
+          if (-not (Test-Path $bin)) {
+            Write-Host "Expected directory not found. Build tree:"
+            Get-ChildItem "C:\b" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+              Select-Object FullName
+            throw "Release bin directory not found: $bin"
+          }
 
           $required = @(
             "llama-server.exe",
@@ -114,54 +135,61 @@ jobs:
           )
 
           foreach ($file in $required) {
-            $path = Join-Path $bin $file
-            if (-not (Test-Path $path)) {
-              throw "Required build output missing: $path"
+            $p = Join-Path $bin $file
+            if (-not (Test-Path $p)) {
+              Write-Host "Current files in $bin:"
+              Get-ChildItem $bin | Sort-Object Name | Select-Object Name, Length
+              throw "Required output missing: $file"
             }
           }
 
-          Write-Host "Required binaries found."
+          Write-Host "All required outputs found:"
           Get-ChildItem $bin | Sort-Object Name | Select-Object Name, Length
 
-      - name: Prepare ZIP
+      - name: Create ZIP
         shell: pwsh
-        working-directory: ROCmFPX
         run: |
-          $source = Resolve-Path "build\bin\Release"
-          $stage = Join-Path (Resolve-Path ".") "package"
+          $bin = "C:\b\bin\Release"
+          $stage = Join-Path $env:RUNNER_TEMP "rocmfpx-package"
+          $zip = Join-Path $env:GITHUB_WORKSPACE "ROCmFPX-Windows-Vulkan-x64.zip"
 
           if (Test-Path $stage) {
             Remove-Item $stage -Recurse -Force
           }
           New-Item -ItemType Directory -Path $stage | Out-Null
 
-          Copy-Item "$source\*" $stage -Recurse -Force
-
-          if (Test-Path "LICENSE") {
-            Copy-Item "LICENSE" $stage -Force
-          }
-          Copy-Item "ROCmFPX-COMMIT.txt" $stage -Force
+          Copy-Item "$bin\*" $stage -Recurse -Force
+          Copy-Item "C:\r\LICENSE" $stage -Force
+          Copy-Item "C:\r\ROCmFPX-COMMIT.txt" $stage -Force
 
           @"
           ROCmFPX Windows Vulkan x64
 
-          Backend:
+          Build:
+            GitHub Actions: windows-2022
+            Generator: Ninja Multi-Config
+            Compiler: MSVC x64
             Vulkan: ON
             HIP: OFF
             CUDA: OFF
+            OpenMP: OFF
+            WebUI: OFF
+            OpenSSL: OFF
 
-          Build runner:
-            GitHub Actions windows-2022
-            Visual Studio 2022 x64
+          The source and build paths are intentionally short:
+            C:\r
+            C:\b
 
-          First check on your PC:
+          This avoids MSBuild/FileTracker path-length failures in the nested
+          vulkan-shaders-gen ExternalProject.
+
+          First test:
             .\llama-server.exe --list-devices
 
-          Dual GPU example:
+          Dual-GPU example:
             -dev Vulkan0,Vulkan1 -sm layer -ts 1,1
           "@ | Set-Content (Join-Path $stage "BUILD-INFO.txt")
 
-          $zip = Join-Path (Resolve-Path ".") "ROCmFPX-Windows-Vulkan-x64.zip"
           if (Test-Path $zip) {
             Remove-Item $zip -Force
           }
@@ -169,10 +197,10 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
           Write-Host "Created: $zip"
 
-      - name: Upload Windows Vulkan package
+      - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
           name: ROCmFPX-Windows-Vulkan-x64
-          path: ROCmFPX/ROCmFPX-Windows-Vulkan-x64.zip
+          path: ROCmFPX-Windows-Vulkan-x64.zip
           if-no-files-found: error
           retention-days: 14
